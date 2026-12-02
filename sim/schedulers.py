@@ -150,6 +150,7 @@ def select_next_job(
             if job.remaining_exec > 0
             and (
                 job.executed > 0
+                or bool(job.held_resources)
                 or job.preemption_level > system_ceiling
             )
         ]
