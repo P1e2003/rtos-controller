@@ -1,0 +1,38 @@
+name: overhead
+duration: 40
+scheduler: RM
+protocol: PIP
+overhead_epsilon: 0
+overload_policy: CONTINUE
+seed: 42
+tasks:
+  - id: T1
+    C: 2
+    T: 8
+    D: 8
+    phase: 1
+    sections:
+      - offset: 0
+        length: 1
+        resource_id: S1
+  - id: T2
+    C: 3
+    T: 10
+    D: 10
+    phase: 2
+    sections:
+      - offset: 0
+        length: 2
+        resource_id: S2
+  - id: T3
+    C: 4
+    T: 20
+    D: 20
+    phase: 0
+    sections:
+      - offset: 0
+        length: 2
+        resource_id: S1
+      - offset: 2
+        length: 1
+        resource_id: S2
