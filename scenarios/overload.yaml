@@ -1,0 +1,32 @@
+name: overload
+duration: 60
+scheduler: RM
+protocol: NONE
+overhead_epsilon: 0
+overload_policy: CONTINUE
+seed: 42
+tasks:
+  - id: T1
+    C: 2
+    T: 5
+    D: 5
+    phase: 0
+    sections: []
+  - id: T2
+    C: 3
+    T: 8
+    D: 8
+    phase: 0
+    sections: []
+  - id: T3
+    C: 4
+    T: 12
+    D: 12
+    phase: 0
+    sections: []
+  - id: T4
+    C: 4
+    T: 20
+    D: 20
+    phase: 0
+    sections: []
