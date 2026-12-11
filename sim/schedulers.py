@@ -130,7 +130,10 @@ def select_next_job(
                 for job in ready_jobs
                 if job is not running_job
                 and job.remaining_exec > 0
-                and job.preemption_level > system_ceiling
+                and (
+                    bool(job.held_resources)
+                    or job.preemption_level > system_ceiling
+                )
                 and _job_is_better(job, running_job, scheduler)
             ]
 

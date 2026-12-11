@@ -47,15 +47,11 @@ class ProtocolHandler(ABC):
         """Remove aborted job from any wait queue and release held mutexes."""
 
 
-def _pop_next_waiter(mutex: Mutex) -> Job | None:
-    """Pop highest effective_priority waiter deterministically (FIFO on ties)."""
-    if not mutex.wait_queue:
-        return None
-    best_idx = 0
-    for idx in range(1, len(mutex.wait_queue)):
-        if mutex.wait_queue[idx].effective_priority > mutex.wait_queue[best_idx].effective_priority:
-            best_idx = idx
-    return mutex.wait_queue.pop(best_idx)
+def _get_mutex(resource_id: str, mutexes: dict[str, Mutex]) -> Mutex:
+    mutex = mutexes.get(resource_id)
+    if mutex is None:
+        raise ValueError(f"Unknown resource: {resource_id}")
+    return mutex
 
 
 def _grant_lock(job: Job, resource_id: str, mutex: Mutex) -> None:
@@ -65,16 +61,28 @@ def _grant_lock(job: Job, resource_id: str, mutex: Mutex) -> None:
         job.held_resources.append(resource_id)
 
 
-def _remove_from_wait_queues(job: Job, mutexes: dict[str, Mutex]) -> None:
+def _wake_all_waiters(mutex: Mutex, resource_id: str) -> None:
+    """Wake all jobs waiting on mutex so the scheduler dispatches deterministically."""
+    for waiter in mutex.wait_queue:
+        if waiter.blocked_on == resource_id:
+            waiter.blocked_on = None
+    mutex.wait_queue.clear()
+
+
+def _remove_from_wait_queues(job: Job, mutexes: dict[str, Mutex]) -> list[Mutex]:
+    """Remove job from every wait queue and return the affected mutexes."""
+    affected: list[Mutex] = []
     for mutex in mutexes.values():
         if job in mutex.wait_queue:
             mutex.wait_queue.remove(job)
+            affected.append(mutex)
     if job.blocked_on is not None:
         job.blocked_on = None
+    return affected
 
 
 class NoneProtocol(ProtocolHandler):
-    """No priority adjustment; FIFO/priority-based blocking."""
+    """No priority adjustment; blocking without elevation."""
 
     def system_ceiling(self, mutexes: dict[str, Mutex]) -> int:
         return 0
@@ -82,28 +90,31 @@ class NoneProtocol(ProtocolHandler):
     def try_acquire(
         self, job: Job, resource_id: str, mutexes: dict[str, Mutex]
     ) -> tuple[bool, int]:
-        mutex = mutexes[resource_id]
+        mutex = _get_mutex(resource_id, mutexes)
         if mutex.owner is None:
             _grant_lock(job, resource_id, mutex)
             return True, 0
 
-        if mutex.owner is not job and job not in mutex.wait_queue:
+        if mutex.owner is job:
+            return True, 0
+
+        if job not in mutex.wait_queue:
             mutex.wait_queue.append(job)
-            job.blocked_on = resource_id
+        job.blocked_on = resource_id
         return False, 0
 
     def release(
         self, job: Job, resource_id: str, mutexes: dict[str, Mutex]
     ) -> int:
-        mutex = mutexes[resource_id]
+        mutex = _get_mutex(resource_id, mutexes)
+        if mutex.owner is not job:
+            return 0
+
+        mutex.owner = None
         if resource_id in job.held_resources:
             job.held_resources.remove(resource_id)
-        if mutex.owner is job:
-            mutex.owner = None
 
-        waiter = _pop_next_waiter(mutex)
-        if waiter is not None:
-            waiter.blocked_on = None
+        _wake_all_waiters(mutex, resource_id)
         return 0
 
     def on_job_abort(self, job: Job, mutexes: dict[str, Mutex]) -> int:
@@ -137,12 +148,12 @@ class PipProtocol(ProtocolHandler):
         old_prio = job.effective_priority
         new_prio = self._compute_eff_priority(job, mutexes)
         job.effective_priority = new_prio
-        return new_prio - old_prio
+        return 1 if new_prio != old_prio else 0
 
     def try_acquire(
         self, job: Job, resource_id: str, mutexes: dict[str, Mutex]
     ) -> tuple[bool, int]:
-        mutex = mutexes[resource_id]
+        mutex = _get_mutex(resource_id, mutexes)
         if mutex.owner is None:
             _grant_lock(job, resource_id, mutex)
             return True, 0
@@ -152,7 +163,7 @@ class PipProtocol(ProtocolHandler):
 
         if job not in mutex.wait_queue:
             mutex.wait_queue.append(job)
-            job.blocked_on = resource_id
+        job.blocked_on = resource_id
 
         delta = self._update_priority(mutex.owner, mutexes)
         return False, delta
@@ -160,29 +171,30 @@ class PipProtocol(ProtocolHandler):
     def release(
         self, job: Job, resource_id: str, mutexes: dict[str, Mutex]
     ) -> int:
-        mutex = mutexes[resource_id]
+        mutex = _get_mutex(resource_id, mutexes)
+        if mutex.owner is not job:
+            return 0
+
+        mutex.owner = None
         if resource_id in job.held_resources:
             job.held_resources.remove(resource_id)
 
         delta = self._update_priority(job, mutexes)
-
-        if mutex.owner is job:
-            mutex.owner = None
-
-        waiter = _pop_next_waiter(mutex)
-        if waiter is not None:
-            waiter.blocked_on = None
-
+        _wake_all_waiters(mutex, resource_id)
         return delta
 
     def on_job_abort(self, job: Job, mutexes: dict[str, Mutex]) -> int:
-        _remove_from_wait_queues(job, mutexes)
+        affected_mutexes = _remove_from_wait_queues(job, mutexes)
         delta = 0
         for rid in list(job.held_resources):
             delta += self.release(job, rid, mutexes)
-        for mutex in mutexes.values():
-            if mutex.owner is not None and mutex.owner is not job:
-                delta += self._update_priority(mutex.owner, mutexes)
+
+        seen_owners: set[int] = set()
+        for mutex in affected_mutexes:
+            owner = mutex.owner
+            if owner is not None and owner is not job and id(owner) not in seen_owners:
+                seen_owners.add(id(owner))
+                delta += self._update_priority(owner, mutexes)
         return delta
 
 
@@ -212,18 +224,18 @@ class CeilingProtocol(ProtocolHandler):
         ]
         new_prio = max(candidates)
         job.effective_priority = new_prio
-        return new_prio - old_prio
+        return 1 if new_prio != old_prio else 0
 
     def try_acquire(
         self, job: Job, resource_id: str, mutexes: dict[str, Mutex]
     ) -> tuple[bool, int]:
-        mutex = mutexes[resource_id]
+        mutex = _get_mutex(resource_id, mutexes)
         if mutex.owner is None:
             _grant_lock(job, resource_id, mutex)
             if self.protocol == ProtocolType.ICPP:
                 old_prio = job.effective_priority
                 job.effective_priority = max(job.effective_priority, mutex.ceiling)
-                return True, job.effective_priority - old_prio
+                return True, (1 if job.effective_priority != old_prio else 0)
             return True, 0
 
         if mutex.owner is job:
@@ -231,13 +243,17 @@ class CeilingProtocol(ProtocolHandler):
 
         if job not in mutex.wait_queue:
             mutex.wait_queue.append(job)
-            job.blocked_on = resource_id
+        job.blocked_on = resource_id
         return False, 0
 
     def release(
         self, job: Job, resource_id: str, mutexes: dict[str, Mutex]
     ) -> int:
-        mutex = mutexes[resource_id]
+        mutex = _get_mutex(resource_id, mutexes)
+        if mutex.owner is not job:
+            return 0
+
+        mutex.owner = None
         if resource_id in job.held_resources:
             job.held_resources.remove(resource_id)
 
@@ -245,13 +261,7 @@ class CeilingProtocol(ProtocolHandler):
         if self.protocol == ProtocolType.ICPP:
             delta = self._restore_icpp_priority(job, mutexes)
 
-        if mutex.owner is job:
-            mutex.owner = None
-
-        waiter = _pop_next_waiter(mutex)
-        if waiter is not None:
-            waiter.blocked_on = None
-
+        _wake_all_waiters(mutex, resource_id)
         return delta
 
     def on_job_abort(self, job: Job, mutexes: dict[str, Mutex]) -> int:
