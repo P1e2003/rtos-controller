@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import pytest
+
 from sim.attribution import (
     AttributionHandler,
     apply_miss_causes,
     classify_miss_cause,
     classify_tick_for_job,
     create_attribution_handler,
+    has_higher_base_priority,
     observed_blocking,
     summarize_jobs_by_task,
 )
@@ -17,6 +20,7 @@ from sim.models import (
     Job,
     MissCause,
     Mutex,
+    OverloadPolicy,
     ProtocolType,
     ScenarioConfig,
     SchedulerType,
@@ -71,6 +75,7 @@ def _make_config(
     protocol: ProtocolType = ProtocolType.NONE,
     duration: int = 20,
     overhead_epsilon: int = 0,
+    overload_policy: OverloadPolicy = OverloadPolicy.CONTINUE,
 ) -> ScenarioConfig:
     return ScenarioConfig(
         name="attribution_test",
@@ -79,6 +84,7 @@ def _make_config(
         protocol=protocol,
         tasks=tasks,
         overhead_epsilon=overhead_epsilon,
+        overload_policy=overload_policy,
         seed=42,
     )
 
@@ -88,17 +94,21 @@ def test_tick_accounting_identity_exact_sum() -> None:
         Task(id="A", C=2, T=5, D=5),
         Task(id="B", C=2, T=10, D=10),
     ]
-    result = Simulator(_make_config(tasks, duration=10)).run()
+    for overhead_epsilon in (0, 1):
+        result = Simulator(
+            _make_config(tasks, duration=15, overhead_epsilon=overhead_epsilon)
+        ).run()
 
-    assert isinstance(
-        result.jobs[0].tick_counts, dict
-    )  # handler loaded via DI
-    for job in result.jobs:
-        if job.finish_time is None:
-            continue
-        assert sum(job.tick_counts.values()) == (
-            job.finish_time - job.release_time
-        )
+        assert isinstance(result.jobs[0].tick_counts, dict)
+        for job in result.jobs:
+            if job.finish_time is not None:
+                assert sum(job.tick_counts.values()) == (
+                    job.finish_time - job.release_time
+                )
+            else:
+                assert sum(job.tick_counts.values()) == (
+                    result.config.duration - job.release_time
+                )
 
 
 def test_push_through_and_ceiling_blocking_not_miscounted_as_interference(
@@ -132,9 +142,59 @@ def test_push_through_and_ceiling_blocking_not_miscounted_as_interference(
     assert observed_blocking(job_m) == 3
 
 
+@pytest.mark.parametrize(
+    ("scheduler", "protocol"),
+    [
+        (SchedulerType.RM, ProtocolType.PIP),
+        (SchedulerType.RM, ProtocolType.ICPP),
+        (SchedulerType.RM, ProtocolType.SRP),
+        (SchedulerType.EDF, ProtocolType.SRP),
+    ],
+)
+def test_push_through_and_ceiling_blocking_end_to_end_with_protocols(
+    scheduler: SchedulerType,
+    protocol: ProtocolType,
+) -> None:
+    pytest.importorskip("sim.protocols")
+    tasks = [
+        Task(
+            id="H",
+            C=3,
+            T=20,
+            D=10,
+            phase=1,
+            sections=(CriticalSection(offset=1, length=1, resource_id="BUS"),),
+        ),
+        Task(id="M", C=6, T=30, D=30, phase=2),
+        Task(
+            id="L",
+            C=6,
+            T=40,
+            D=40,
+            phase=0,
+            sections=(CriticalSection(offset=0, length=5, resource_id="BUS"),),
+        ),
+    ]
+    result = Simulator(
+        _make_config(tasks, scheduler=scheduler, protocol=protocol, duration=40)
+    ).run()
+
+    job_m = next(j for j in result.jobs if j.task_id == "M" and j.job_index == 0)
+    assert job_m.tick_counts[TickCategory.CEILING_OR_PUSH_THROUGH_BLOCKING] > 0
+    assert observed_blocking(job_m) > 0
+    assert all(
+        job.tick_counts[TickCategory.INVERSION] == 0 for job in result.jobs
+    )
+    for job in result.jobs:
+        if job.finish_time is not None:
+            assert sum(job.tick_counts.values()) == (
+                job.finish_time - job.release_time
+            )
+
+
 def test_pathfinder_inversion_ticks_and_inversion_miss() -> None:
     # Classic Pathfinder under NONE:
-    # L holds S; H blocks on S; M preempts L → inversion on H.
+    # L holds S; H blocks on S; M preempts L -> inversion on H.
     task_l = Task(
         id="L",
         C=5,
@@ -184,6 +244,116 @@ def test_pathfinder_inversion_ticks_and_inversion_miss() -> None:
     summary = summarize_jobs_by_task(result)
     assert summary["H"]["total_inversion_ticks"] > 0
     assert summary["H"]["miss_causes"].get("INVERSION_MISS", 0) >= 1
+
+
+def test_aborted_pathfinder_job_classified_as_inversion_miss() -> None:
+    # Under OverloadPolicy.ABORT, H_0 is aborted at abs_deadline=6 (finish_time=None)
+    # even when total simulation duration is long (100 ticks).
+    tasks = [
+        Task(
+            id="L",
+            C=5,
+            T=40,
+            D=40,
+            phase=0,
+            sections=(CriticalSection(offset=0, length=4, resource_id="S"),),
+        ),
+        Task(
+            id="H",
+            C=2,
+            T=20,
+            D=5,
+            phase=1,
+            sections=(CriticalSection(offset=0, length=1, resource_id="S"),),
+        ),
+        Task(id="M", C=3, T=30, D=30, phase=2),
+    ]
+    result = Simulator(
+        _make_config(
+            tasks,
+            duration=100,
+            overload_policy=OverloadPolicy.ABORT,
+        )
+    ).run()
+
+    job_h0 = next(
+        job for job in result.jobs if job.task_id == "H" and job.job_index == 0
+    )
+    assert job_h0.missed is True
+    assert job_h0.finish_time is None
+    assert sum(job_h0.tick_counts.values()) == (
+        job_h0.abs_deadline - job_h0.release_time
+    )
+    assert job_h0.tick_counts[TickCategory.INVERSION] == 3
+
+    apply_miss_causes(result, admission_accepted=False)
+    assert job_h0.miss_cause == MissCause.INVERSION_MISS
+
+
+def test_same_task_overload_backlog_counts_as_interference() -> None:
+    # Two active jobs of the same task under RM overload must classify the
+    # newer job waiting on the earlier job as INTERFERENCE, never blocking.
+    earlier = _make_job(
+        "L", job_index=0, release_time=0, abs_deadline=10, base_priority=1
+    )
+    later = _make_job(
+        "L", job_index=1, release_time=10, abs_deadline=20, base_priority=1
+    )
+    assert has_higher_base_priority(earlier, later, SchedulerType.RM) is True
+    assert (
+        classify_tick_for_job(
+            later,
+            running_job=earlier,
+            is_overhead=False,
+            scheduler=SchedulerType.RM,
+            mutexes={},
+        )
+        == TickCategory.INTERFERENCE
+    )
+
+    # End-to-end lock-free overload scenario under RM + CONTINUE:
+    # zero mutexes -> observed_blocking must be 0 for every job.
+    overload_tasks = [
+        Task(id="H", C=4, T=5, D=5),
+        Task(id="L", C=4, T=6, D=6),
+    ]
+    result = Simulator(
+        _make_config(overload_tasks, scheduler=SchedulerType.RM, duration=20)
+    ).run()
+    assert all(observed_blocking(job) == 0 for job in result.jobs)
+    apply_miss_causes(result, admission_accepted=False)
+    assert any(job.miss_cause == MissCause.OVERLOAD_MISS for job in result.jobs)
+
+
+def test_higher_priority_overrun_causes_overrun_miss_on_victim() -> None:
+    # Admission-accepted RM set (T_H=6 < T_L=8, U = 2/6 + 3/8 = 0.71 <= 1.0,
+    # overhead_epsilon = 0): H overruns its WCET (2 -> 6), causing L (within
+    # its WCET 3) to miss its deadline at t=8.
+    tasks = [
+        Task(id="H", C=2, T=6, D=6),
+        Task(id="L", C=3, T=8, D=8),
+    ]
+
+    def overrun_h(task: Task, job_index: int, rng: object) -> int:
+        if task.id == "H" and job_index == 0:
+            return 6
+        return task.C
+
+    result = Simulator(
+        _make_config(tasks, scheduler=SchedulerType.RM, duration=12),
+        exec_time_fn=overrun_h,
+    ).run()
+    result.admission_accepted = True
+
+    job_l0 = next(
+        job for job in result.jobs if job.task_id == "L" and job.job_index == 0
+    )
+    assert job_l0.missed is True
+    assert job_l0.actual_exec == job_l0.wcet
+
+    # apply_miss_causes defaults admission_accepted & total_utilization from result.
+    apply_miss_causes(result)
+    assert job_l0.miss_cause == MissCause.OVERRUN_OR_OVERHEAD_MISS
 
 
 def test_edf_equal_deadline_tie_counts_as_interference() -> None:

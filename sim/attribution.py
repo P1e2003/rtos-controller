@@ -26,16 +26,34 @@ def has_higher_base_priority(
     Classification uses base priority / base EDF deadline only — never
     ``effective_priority`` — so PIP push-through and ICPP/SRP ceiling
     elevation are attributed as protocol blocking, not interference.
+    Tie-breaking mirrors ``sim.schedulers._job_sort_key`` so earlier jobs of
+    the same task under overload are classified as interference, not blocking.
     """
     if scheduler in (SchedulerType.RM, SchedulerType.DM):
-        if a.base_priority != b.base_priority:
-            return a.base_priority > b.base_priority
-        return a.task_id < b.task_id
+        return (
+            -a.base_priority,
+            a.task_id,
+            a.release_time,
+            a.job_index,
+        ) < (
+            -b.base_priority,
+            b.task_id,
+            b.release_time,
+            b.job_index,
+        )
 
     if scheduler == SchedulerType.EDF:
-        if a.abs_deadline != b.abs_deadline:
-            return a.abs_deadline < b.abs_deadline
-        return a.task_id < b.task_id
+        return (
+            a.abs_deadline,
+            a.task_id,
+            a.release_time,
+            a.job_index,
+        ) < (
+            b.abs_deadline,
+            b.task_id,
+            b.release_time,
+            b.job_index,
+        )
 
     raise ValueError(f"Unsupported scheduler: {scheduler}")
 
@@ -88,16 +106,22 @@ def classify_miss_cause(
     admission_accepted: bool | None,
     total_utilization: float,
     overhead_epsilon: int,
+    scenario_had_overrun: bool = False,
 ) -> MissCause:
     """Total-function miss-cause classifier; never returns None."""
     inv = job.tick_counts[TickCategory.INVERSION]
+    rel_deadline = job.abs_deadline - job.release_time
 
     if job.finish_time is not None:
         obs_resp = job.finish_time - job.release_time
     else:
-        obs_resp = duration - job.release_time
-
-    rel_deadline = job.abs_deadline - job.release_time
+        recorded_ticks = sum(job.tick_counts.values())
+        if recorded_ticks >= rel_deadline:
+            # Aborted or unfinished job: use actual active ticks + remaining work
+            # so aborted jobs do not inflate obs_resp with post-abort duration.
+            obs_resp = recorded_ticks + job.remaining_exec
+        else:
+            obs_resp = duration - job.release_time
 
     if inv > 0:
         if obs_resp - inv <= rel_deadline:
@@ -105,7 +129,9 @@ def classify_miss_cause(
         return MissCause.MIXED_OVERLOAD_AND_INVERSION
 
     if admission_accepted is True and (
-        job.actual_exec > job.wcet or overhead_epsilon > 0
+        job.actual_exec > job.wcet
+        or scenario_had_overrun
+        or overhead_epsilon > 0
     ):
         return MissCause.OVERRUN_OR_OVERHEAD_MISS
 
@@ -118,12 +144,25 @@ def classify_miss_cause(
 def apply_miss_causes(
     result: SimulationResult,
     *,
-    admission_accepted: bool | None,
-    total_utilization: float,
+    admission_accepted: bool | None = None,
+    total_utilization: float | None = None,
 ) -> None:
     """Post-pass: assign MissCause on every missed job in *result*."""
     duration = result.config.duration
     overhead_epsilon = result.config.overhead_epsilon
+    effective_admission = (
+        admission_accepted
+        if admission_accepted is not None
+        else result.admission_accepted
+    )
+    effective_util = (
+        total_utilization
+        if total_utilization is not None
+        else sum(task.C / task.T for task in result.config.tasks)
+    )
+    scenario_had_overrun = any(
+        job.actual_exec > job.wcet for job in result.jobs
+    )
 
     for job in result.jobs:
         if not job.missed:
@@ -131,9 +170,10 @@ def apply_miss_causes(
         job.miss_cause = classify_miss_cause(
             job,
             duration=duration,
-            admission_accepted=admission_accepted,
-            total_utilization=total_utilization,
+            admission_accepted=effective_admission,
+            total_utilization=effective_util,
             overhead_epsilon=overhead_epsilon,
+            scenario_had_overrun=scenario_had_overrun,
         )
 
 
