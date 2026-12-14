@@ -25,7 +25,7 @@ TRACE_COLUMNS = [
     "category",
     "is_overhead",
     "system_ceiling",
-]   
+]
 
 SUMMARY_COLUMNS = [
     "scenario",
@@ -118,6 +118,7 @@ def execute_configuration(
     )
     return result
 
+
 def trace_filename(result: SimulationResult) -> str:
     """Build canonical per-tick trace filename."""
     cfg = result.config
@@ -130,7 +131,13 @@ def trace_filename(result: SimulationResult) -> str:
 
 
 def write_trace_csv(result: SimulationResult, out_path: Path) -> None:
-    """Export per-tick trace rows matching the canonical CSV contract."""
+    """Export per-tick trace rows matching the canonical CSV contract.
+
+    Idle ticks (no active jobs) emit a sentinel row with empty ``task_id`` and
+    ``job_index`` and ``category="IDLE"`` so downstream plotters preserve the
+    full timeline; consumers should handle ``IDLE`` rows before parsing
+    ``job_index`` as an integer.
+    """
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=TRACE_COLUMNS)
@@ -149,9 +156,14 @@ def write_trace_csv(result: SimulationResult, out_path: Path) -> None:
                 )
                 continue
 
-            for job_key in sorted(record.job_states.keys()):
-                task_id, job_index_str = job_key.rsplit("_", 1)
-                category = record.job_states[job_key]
+            ordered_jobs = sorted(
+                (
+                    (*job_key.rsplit("_", 1), category)
+                    for job_key, category in record.job_states.items()
+                ),
+                key=lambda item: (item[0], int(item[1])),
+            )
+            for task_id, job_index_str, category in ordered_jobs:
                 writer.writerow(
                     {
                         "tick": record.tick,
@@ -180,7 +192,7 @@ def build_summary_rows(result: SimulationResult) -> list[dict[str, object]]:
             (
                 job.finish_time - job.release_time
                 if job.finish_time is not None
-                else cfg.duration - job.release_time
+                else sum(job.tick_counts.values())
             )
             for job in task_jobs
         ]
