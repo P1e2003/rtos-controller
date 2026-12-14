@@ -1,0 +1,38 @@
+name: chain_blocking
+duration: 20
+scheduler: RM
+protocol: PIP
+overhead_epsilon: 0
+overload_policy: CONTINUE
+seed: 42
+tasks:
+  - id: L1
+    C: 4
+    T: 40
+    D: 40
+    phase: 0
+    sections:
+      - offset: 0
+        length: 3
+        resource_id: S1
+  - id: L2
+    C: 4
+    T: 30
+    D: 30
+    phase: 1
+    sections:
+      - offset: 0
+        length: 3
+        resource_id: S2
+  - id: H
+    C: 4
+    T: 20
+    D: 7
+    phase: 2
+    sections:
+      - offset: 0
+        length: 1
+        resource_id: S1
+      - offset: 1
+        length: 1
+        resource_id: S2
