@@ -14,7 +14,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 
-import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.pyplot as plt
 
 SERIES_STYLE: dict[tuple[str, str], dict[str, object]] = {
     ("RM", "NONE"): {
