@@ -12,8 +12,8 @@ import matplotlib
 
 matplotlib.use("Agg")
 
-import matplotlib.patches as mpatches
-import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
 
 CATEGORY_COLORS: dict[str, str] = {
     "RUNNING": "#2ca02c",

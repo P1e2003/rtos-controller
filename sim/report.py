@@ -1,4 +1,3 @@
-
 """Generate the Issue #10 capstone evaluation report in Markdown."""
 
 from __future__ import annotations
@@ -11,6 +10,8 @@ from typing import Any
 
 from sim.controller import protect_scenario
 from sim.loader import load_scenario
+
+DEFAULT_SCENARIOS_DIR = Path(__file__).resolve().parent.parent / "scenarios"
 
 CONTROLLER_SCENARIOS = (
     "pathfinder",
@@ -79,7 +80,10 @@ def scenario_comparison(rows: list[dict[str, str]]) -> str:
 
         table_rows = []
 
-        for key in sorted(grouped):
+        for key in sorted(
+            grouped,
+            key=lambda item: (item[0], item[1], item[2], number(item[3])),
+        ):
             if key[0] != scenario:
                 continue
 
@@ -325,82 +329,135 @@ def jitter_summary(rows: list[dict[str, str]]) -> str:
     )
 
 
-def posix_comparison(rows: list[dict[str, str]]) -> str:
-    """Compare Linux SCHED_FIFO response times against NONE."""
+def _extract_sim_pathfinder_responses(
+    core_rows: list[dict[str, str]] | None,
+) -> dict[str, float]:
+    """Extract Pathfinder RM Task H (epsilon=0) response times by protocol."""
+    if not core_rows:
+        return {}
+
+    responses: dict[str, float] = {}
+    for row in core_rows:
+        if row.get("scenario", "").strip().lower() != "pathfinder":
+            continue
+        if row.get("scheduler", "").strip().upper() != "RM":
+            continue
+        if row.get("task_id", "").strip().upper() != "H":
+            continue
+        if int(round(number(row.get("epsilon"), default=-1.0))) != 0:
+            continue
+
+        protocol = row.get("protocol", "").strip().upper()
+        response = number(row.get("max_response_time"), default=-1.0)
+        if protocol and response > 0:
+            responses[protocol] = response
+
+    return responses
+
+
+def posix_comparison(
+    rows: list[dict[str, str]],
+    core_rows: list[dict[str, str]] | None = None,
+) -> str:
+    """Compare Python simulator and Linux SCHED_FIFO latency reductions vs NONE."""
     if not rows:
         return (
             "_POSIX results are unavailable. The Linux SCHED_FIFO "
             "comparison was skipped or posix_results.csv was not generated._"
         )
 
-    responses = {}
+    posix_responses: dict[str, float] = {}
 
     for row in rows:
-        protocol = row.get("protocol", "").strip()
+        protocol = row.get("protocol", "").strip().upper()
         response = number(row.get("h_response_ms"), default=-1.0)
 
-        if response > 0:
-            responses[protocol] = response
+        if protocol and response > 0:
+            posix_responses[protocol] = response
 
-    none_response = responses.get("PTHREAD_PRIO_NONE")
+    posix_none = posix_responses.get("PTHREAD_PRIO_NONE")
 
-    if none_response is None:
+    if posix_none is None:
         return (
             "_POSIX comparison unavailable: a valid "
             "PTHREAD_PRIO_NONE baseline was not found._"
         )
 
+    sim_responses = _extract_sim_pathfinder_responses(core_rows)
+    sim_none = sim_responses.get("NONE")
+
     table_rows = []
 
-    for protocol in (
-        "PTHREAD_PRIO_INHERIT",
-        "PTHREAD_PRIO_PROTECT",
+    for sim_protocol, posix_protocol in (
+        ("PIP", "PTHREAD_PRIO_INHERIT"),
+        ("ICPP", "PTHREAD_PRIO_PROTECT"),
     ):
-        response = responses.get(protocol)
+        sim_val = sim_responses.get(sim_protocol)
+        if sim_none is not None and sim_val is not None:
+            sim_reduction = ((sim_none - sim_val) / sim_none) * 100.0
+            sim_speedup = sim_none / sim_val
+            sim_cells = [
+                f"{sim_val:.2f} ticks",
+                f"{sim_reduction:.1f}%",
+                f"{sim_speedup:.2f}x",
+            ]
+        else:
+            sim_cells = ["Unavailable", "Unavailable", "Unavailable"]
 
-        if response is None:
-            table_rows.append(
-                [protocol, "Unavailable", "Unavailable", "Unavailable"]
-            )
-            continue
-
-        latency_reduction = (
-            (none_response - response) / none_response
-        ) * 100.0
-
-        speedup = none_response / response
+        posix_val = posix_responses.get(posix_protocol)
+        if posix_val is not None:
+            posix_reduction = ((posix_none - posix_val) / posix_none) * 100.0
+            posix_speedup = posix_none / posix_val
+            posix_cells = [
+                f"{posix_val:.2f} ms",
+                f"{posix_reduction:.1f}%",
+                f"{posix_speedup:.2f}x",
+            ]
+        else:
+            posix_cells = ["Unavailable", "Unavailable", "Unavailable"]
 
         table_rows.append(
             [
-                protocol,
-                f"{response:.2f} ms",
-                f"{latency_reduction:.1f}%",
-                f"{speedup:.2f}x",
+                f"{sim_protocol} / {posix_protocol}",
+                *sim_cells,
+                *posix_cells,
             ]
         )
 
+    baseline_parts = [f"Linux SCHED_FIFO NONE baseline: **{posix_none:.2f} ms**"]
+    if sim_none is not None:
+        baseline_parts.insert(
+            0,
+            f"Python simulator (Pathfinder RM, Task H) NONE baseline: "
+            f"**{sim_none:.2f} ticks**",
+        )
+
     return (
-        f"NONE baseline response: **{none_response:.2f} ms**\n\n"
+        " | ".join(baseline_parts)
+        + "\n\n"
         + markdown_table(
             [
-                "POSIX protocol",
-                "H response",
-                "Latency reduction vs NONE",
-                "Speedup vs NONE",
+                "Protocol (Simulator / POSIX)",
+                "Sim H response",
+                "Sim reduction vs NONE",
+                "Sim speedup",
+                "POSIX H response",
+                "POSIX reduction vs NONE",
+                "POSIX speedup",
             ],
             table_rows,
         )
         + "\n\n"
         "_Note: POSIX measurements depend on the Linux scheduler and "
-        "VM/hypervisor timing. They are a real-OS cross-check, not a "
-        "replacement for the deterministic simulator._"
+        "VM/hypervisor timing jitter. They are a real-OS cross-check "
+        "alongside the deterministic Python simulator, not a replacement for it._"
     )
 
 
 def generate_report(
     input_dir: Path,
     output_path: Path,
-    scenarios_dir: Path = Path("scenarios"),
+    scenarios_dir: Path = DEFAULT_SCENARIOS_DIR,
 ) -> str:
     """Generate and write the complete capstone Markdown report."""
     core_rows = read_csv(input_dir / "core_summary.csv")
@@ -426,9 +483,9 @@ def generate_report(
         "",
         jitter_summary(jitter_rows),
         "",
-        "## 4. Linux POSIX SCHED_FIFO cross-check",
+        "## 4. Simulator vs. Linux POSIX SCHED_FIFO comparison",
         "",
-        posix_comparison(posix_rows),
+        posix_comparison(posix_rows, core_rows),
         "",
         "## 5. Reproducibility notes",
         "",
@@ -474,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--scenarios-dir",
         type=Path,
-        default=Path("scenarios"),
+        default=DEFAULT_SCENARIOS_DIR,
         help="Directory containing the controller scenario YAML files.",
     )
 

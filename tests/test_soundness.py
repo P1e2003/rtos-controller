@@ -1,4 +1,3 @@
-
 """Deterministic randomized soundness tests for admission and simulation.
 
 Issue #10: compare admission-control guarantees against actual tick-level
@@ -83,38 +82,63 @@ def _generate_task_set(
 
     # Prevent integer rounding from producing overloaded task sets.
     while sum(c / t for c, t in zip(execution_costs, periods)) > 0.99:
+        reducible = [
+            i for i in range(task_count) if execution_costs[i] > 1
+        ]
+        if not reducible:
+            break
         largest = max(
-            range(task_count),
+            reducible,
             key=lambda i: execution_costs[i] / periods[i],
         )
-        if execution_costs[largest] <= 1:
-            break
         execution_costs[largest] -= 1
 
-    # Ensure utilization remains inside the intended test range.
+    # Ensure utilization remains inside the intended [0.70, 0.99] test range.
     utilization = sum(
         c / t for c, t in zip(execution_costs, periods)
     )
     if utilization < 0.70:
-        execution_costs = [
-            min(period, cost + 1)
-            for cost, period in zip(execution_costs, periods)
-        ]
+        for i in sorted(
+            range(task_count),
+            key=lambda idx: periods[idx],
+            reverse=True,
+        ):
+            delta = 1.0 / periods[i]
+            if (
+                execution_costs[i] < periods[i]
+                and utilization + delta <= 0.99
+            ):
+                execution_costs[i] += 1
+                utilization += delta
+                if utilization >= 0.70:
+                    break
 
-    resource_count = rng.randint(1, min(3, task_count // 2))
+    # Assign 1-3 shared mutexes across tasks (each mutex used by >= 2 distinct
+    # tasks; tasks with C >= 2 may hold up to 2 non-nested critical sections).
+    task_capacities = [min(2, cost) for cost in execution_costs]
+    max_resources = max(1, min(3, sum(task_capacities) // 2))
+    resource_count = rng.randint(1, max_resources)
     resource_ids = [f"LOCK_{i}" for i in range(resource_count)]
 
-    # Ensure every generated resource is shared by at least two tasks.
-    resource_assignment = []
-    for resource_index in range(resource_count):
-        resource_assignment.extend(
-            [resource_ids[resource_index]] * 2
+    task_resources: list[list[str]] = [[] for _ in range(task_count)]
+    for rid in resource_ids:
+        candidates = [
+            i
+            for i in range(task_count)
+            if len(task_resources[i]) < task_capacities[i]
+            and rid not in task_resources[i]
+        ]
+        rng.shuffle(candidates)
+        candidates.sort(
+            key=lambda idx: task_capacities[idx] - len(task_resources[idx]),
+            reverse=True,
         )
+        for idx in candidates[:2]:
+            task_resources[idx].append(rid)
 
-    while len(resource_assignment) < task_count:
-        resource_assignment.append(rng.choice(resource_ids))
-
-    rng.shuffle(resource_assignment)
+    for i in range(task_count):
+        if not task_resources[i]:
+            task_resources[i].append(rng.choice(resource_ids))
 
     # Include both synchronous and non-zero release phases.
     synchronous = index % 2 == 0
@@ -132,15 +156,36 @@ def _generate_task_set(
 
         phase = 0 if synchronous else rng.randint(1, period - 1)
 
-        # One non-nested critical section per task.
-        section_length = rng.randint(1, min(cost, 2))
-        section_offset = rng.randint(0, cost - section_length)
-
-        section = CriticalSection(
-            offset=section_offset,
-            length=section_length,
-            resource_id=resource_assignment[i],
-        )
+        # Build 1-2 non-nested, non-overlapping critical sections within [0, C].
+        assigned = task_resources[i]
+        if len(assigned) == 1:
+            section_length = rng.randint(1, min(cost, 2))
+            section_offset = rng.randint(0, cost - section_length)
+            sections = (
+                CriticalSection(
+                    offset=section_offset,
+                    length=section_length,
+                    resource_id=assigned[0],
+                ),
+            )
+        else:
+            len1 = rng.randint(1, min(2, cost - 1))
+            len2 = rng.randint(1, min(2, cost - len1))
+            slack = cost - len1 - len2
+            gap0 = rng.randint(0, slack)
+            gap1 = rng.randint(0, slack - gap0)
+            sections = (
+                CriticalSection(
+                    offset=gap0,
+                    length=len1,
+                    resource_id=assigned[0],
+                ),
+                CriticalSection(
+                    offset=gap0 + len1 + gap1,
+                    length=len2,
+                    resource_id=assigned[1],
+                ),
+            )
 
         tasks.append(
             Task(
@@ -149,7 +194,7 @@ def _generate_task_set(
                 T=period,
                 D=deadline,
                 phase=phase,
-                sections=(section,),
+                sections=sections,
             )
         )
 
@@ -175,6 +220,9 @@ def test_randomized_admission_soundness(
     non_harmonic_admitted: set[int] = set()
     jobs_with_observed_blocking = 0
     admitted_simulations = 0
+    admitted_by_config: dict[tuple[SchedulerType, ProtocolType], int] = {
+        cfg: 0 for cfg in CONFIGURATIONS
+    }
 
     for index, tasks in enumerate(randomized_task_sets):
         periods = [task.T for task in tasks]
@@ -200,6 +248,7 @@ def test_randomized_admission_soundness(
                 continue
 
             admitted_simulations += 1
+            admitted_by_config[(scheduler, protocol)] += 1
 
             if (
                 not harmonic
@@ -289,6 +338,12 @@ def test_randomized_admission_soundness(
         "No randomized task sets passed admission."
     )
 
+    for cfg, count in admitted_by_config.items():
+        assert count >= 50, (
+            f"Insufficient admitted task sets for "
+            f"{cfg[0].value}/{cfg[1].value}: {count}"
+        )
+
     assert len(non_harmonic_admitted) >= 50, (
         "Insufficient non-harmonic admitted task sets in the "
         f"0.75-0.99 utilization band: {len(non_harmonic_admitted)}"
@@ -323,6 +378,16 @@ def test_generator_covers_required_task_set_properties(
     )
 
     assert any(
+        all(task.D == task.T for task in tasks)
+        for tasks in randomized_task_sets
+    )
+
+    assert any(
+        any(task.D < task.T for task in tasks)
+        for tasks in randomized_task_sets
+    )
+
+    assert any(
         all(task.phase == 0 for task in tasks)
         for tasks in randomized_task_sets
     )
@@ -337,6 +402,7 @@ def test_generator_covers_required_task_set_properties(
         for tasks in randomized_task_sets
     )
 
+    observed_resource_counts: set[int] = set()
     for tasks in randomized_task_sets:
         resource_users: dict[str, set[str]] = {}
 
@@ -347,9 +413,15 @@ def test_generator_covers_required_task_set_properties(
                 ).add(task.id)
 
         assert 1 <= len(resource_users) <= 3
+        observed_resource_counts.add(len(resource_users))
 
         # Every generated mutex is shared across at least two tasks.
         assert all(
             len(users) >= 2
             for users in resource_users.values()
         )
+
+    assert observed_resource_counts == {1, 2, 3}, (
+        f"Expected 1, 2, and 3 shared mutexes to all be exercised, "
+        f"got {sorted(observed_resource_counts)}"
+    )

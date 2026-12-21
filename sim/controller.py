@@ -312,12 +312,9 @@ def format_decision(
             else ""
         ),
         f"  Strategy: {decision.strategy.value}",
-        (
-            f"  After:    {decision.recommended_scheduler.value} + "
-            f"{decision.recommended_protocol.value} "
-            f"| accepted={decision.mitigated_accepted} "
-            f"| U={decision.admission_after.total_utilization:.3f}"
-        ),
+        f"  After:    {decision.recommended_scheduler.value} + {decision.recommended_protocol.value} "
+        f"| accepted={decision.mitigated_accepted} "
+        f"| U={decision.admission_after.total_utilization:.3f}",
         f"  Kept:     {', '.join(decision.kept_task_ids) or '(none)'}",
         f"  Shed:     {', '.join(decision.shed_task_ids) or '(none)'}",
         f"  Summary:  {decision.explanation}",
